@@ -1,3 +1,6 @@
+import http from "node:http";
+import https from "node:https";
+import zlib from "node:zlib";
 import {
   START_URLS,
   REQUEST_TIMEOUT,
@@ -23,41 +26,146 @@ function sleep(seconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, seconds * 1000));
 }
 
-async function fetchHtml(url: string): Promise<string> {
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      headers: {
-        "User-Agent": USER_AGENT,
-        Accept: "text/html,application/xhtml+xml",
-        "Accept-Language": "en-US,en;q=0.8",
+function updateCookies(
+  cookieJar: Map<string, string>,
+  setCookieHeader?: string | string[]
+): void {
+  if (!setCookieHeader) return;
+  const entries = Array.isArray(setCookieHeader)
+    ? setCookieHeader
+    : [setCookieHeader];
+  for (const entry of entries) {
+    const firstPart = entry.split(";")[0]?.trim();
+    if (!firstPart) continue;
+    const eqIndex = firstPart.indexOf("=");
+    if (eqIndex > 0) {
+      const name = firstPart.slice(0, eqIndex).trim();
+      const value = firstPart.slice(eqIndex + 1).trim();
+      cookieJar.set(name, value);
+    }
+  }
+}
+
+function formatCookieHeader(cookieJar: Map<string, string>): string | undefined {
+  if (cookieJar.size === 0) return undefined;
+  return Array.from(cookieJar.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join("; ");
+}
+
+function httpGetRaw(
+  url: string,
+  cookieJar: Map<string, string>,
+  redirectsRemaining = 5
+): Promise<{
+  statusCode: number;
+  headers: http.IncomingHttpHeaders;
+  body: string;
+}> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    const client = parsed.protocol === "https:" ? https : http;
+    const headers: Record<string, string> = {
+      "User-Agent": USER_AGENT,
+      Accept: "text/html,application/xhtml+xml",
+      "Accept-Language": "en-US,en;q=0.8",
+      "Accept-Encoding": "gzip, deflate",
+    };
+    const cookieHeader = formatCookieHeader(cookieJar);
+    if (cookieHeader) {
+      headers.Cookie = cookieHeader;
+    }
+
+    const req = client.get(
+      parsed,
+      {
+        headers,
+        timeout: REQUEST_TIMEOUT * 1000,
       },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT * 1000),
+      (res) => {
+        updateCookies(cookieJar, res.headers["set-cookie"]);
+        const statusCode = res.statusCode ?? 0;
+
+        if (
+          statusCode >= 300 &&
+          statusCode < 400 &&
+          res.headers.location &&
+          redirectsRemaining > 0
+        ) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          httpGetRaw(nextUrl, cookieJar, redirectsRemaining - 1)
+            .then(resolve)
+            .catch(reject);
+          return;
+        }
+
+        const encoding = String(
+          res.headers["content-encoding"] || ""
+        ).toLowerCase();
+        let stream: NodeJS.ReadableStream = res;
+        if (encoding === "gzip") {
+          stream = res.pipe(zlib.createGunzip());
+        } else if (encoding === "deflate") {
+          stream = res.pipe(zlib.createInflate());
+        }
+
+        const chunks: Buffer[] = [];
+        stream.on("data", (chunk: Buffer) => chunks.push(chunk));
+        stream.on("end", () => {
+          resolve({
+            statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf-8"),
+          });
+        });
+        stream.on("error", reject);
+      }
+    );
+
+    req.on("timeout", () => {
+      req.destroy(new Error(`Timed out after ${REQUEST_TIMEOUT}s`));
     });
+    req.on("error", reject);
+  });
+}
+
+async function fetchHtml(
+  url: string,
+  cookieJar: Map<string, string>
+): Promise<string> {
+  let result: {
+    statusCode: number;
+    headers: http.IncomingHttpHeaders;
+    body: string;
+  };
+  try {
+    result = await httpGetRaw(url, cookieJar);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new CrawlError(`Request failed for ${url}: ${message}`);
   }
 
-  if (response.status === 403 || response.status === 429) {
+  if (result.statusCode === 403 || result.statusCode === 429) {
     throw new CrawlError(
-      `Access denied/rate limited (HTTP ${response.status}) at ${url}. The collector will not bypass access controls.`,
+      `Access denied/rate limited (HTTP ${result.statusCode}) at ${url}. The collector will not bypass access controls.`,
       true
     );
   }
-  if (response.status >= 400) {
-    throw new CrawlError(`HTTP ${response.status} at ${url}`);
+  if (result.statusCode >= 400) {
+    throw new CrawlError(`HTTP ${result.statusCode} at ${url}`);
   }
 
-  const contentType = (response.headers.get("content-type") || "").toLowerCase();
+  const contentType = String(
+    result.headers["content-type"] || ""
+  ).toLowerCase();
   if (!contentType.includes("text/html")) {
     throw new CrawlError(
       `Expected HTML but received ${JSON.stringify(contentType)} at ${url}`
     );
   }
 
-  const text = await response.text();
-  const lowered = text.slice(0, 10000).toLowerCase();
+  const lowered = result.body.slice(0, 10000).toLowerCase();
   const challengeMarkers = [
     "cf-chl-",
     "just a moment",
@@ -72,13 +180,14 @@ async function fetchHtml(url: string): Promise<string> {
     );
   }
 
-  return text;
+  return result.body;
 }
 
 async function crawlSingleSource(
   startUrl: string,
   visited: Set<string>,
   collected: Record<string, TitleItem>,
+  cookieJar: Map<string, string>,
   onProgress?: (msg: string) => void
 ): Promise<SourceScanResult> {
   let current: string | null = canonicalUrl(startUrl);
@@ -96,7 +205,7 @@ async function crawlSingleSource(
     console.log(progressMsg);
     onProgress?.(progressMsg);
 
-    const html = await fetchHtml(current);
+    const html = await fetchHtml(current, cookieJar);
     const pageItems = extractTitles(html, current);
     console.log(`  Found ${pageItems.length} candidate titles`);
     sourceTitles += pageItems.length;
@@ -146,6 +255,7 @@ export async function crawl(
   const visited = new Set<string>();
   const collected: Record<string, TitleItem> = {};
   const sourceResults: SourceScanResult[] = [];
+  const cookieJar = new Map<string, string>();
   let totalPages = 0;
 
   for (let i = 0; i < targets.length; i++) {
@@ -155,6 +265,7 @@ export async function crawl(
         startUrl,
         visited,
         collected,
+        cookieJar,
         onProgress
       );
       totalPages += result.pages_scanned;
