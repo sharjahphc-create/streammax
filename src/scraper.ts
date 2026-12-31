@@ -207,24 +207,14 @@ export function mergeRecords(
       ...old,
       title: item.title,
       url: item.url,
+      category: item.category ?? null,
+      year: item.year ?? old.year ?? null,
+      duration: item.duration ?? old.duration ?? null,
+      thumbnail: item.thumbnail ?? old.thumbnail ?? null,
+      source_page: item.source_page || old.source_page,
       first_seen_utc: old.first_seen_utc || timestamp,
       last_seen_utc: timestamp,
     };
-    if (item.category !== null && item.category !== undefined) {
-      record.category = item.category;
-    }
-    if (item.year !== null && item.year !== undefined) {
-      record.year = item.year;
-    }
-    if (item.duration !== null && item.duration !== undefined) {
-      record.duration = item.duration;
-    }
-    if (item.thumbnail !== null && item.thumbnail !== undefined) {
-      record.thumbnail = item.thumbnail;
-    }
-    if (item.source_page) {
-      record.source_page = item.source_page;
-    }
     merged[item.url] = record;
   }
 

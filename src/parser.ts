@@ -1,5 +1,5 @@
 import * as cheerio from "cheerio";
-import type { Element } from "domhandler";
+import type { AnyNode } from "domhandler";
 import type { TitleItem } from "./types.js";
 
 const SKIP_TEXT = new Set([
@@ -14,6 +14,7 @@ const SKIP_TEXT = new Set([
   "genres",
   "years",
   "all casts",
+  "•",
 ]);
 
 export function cleanText(value?: string | null): string | null {
@@ -54,19 +55,26 @@ function resolveUrl(baseUrl: string, href: string): string | null {
 
 function findCardContainer(
   $: cheerio.CheerioAPI,
-  link: cheerio.Cheerio<Element>
-): cheerio.Cheerio<Element> {
+  link: cheerio.Cheerio<AnyNode>
+): cheerio.Cheerio<AnyNode> {
+  const explicitCard = link.closest("article, .movie-card");
+  if (explicitCard.length > 0) {
+    return explicitCard.first();
+  }
+
   let node = link;
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 6; i++) {
     const parent = node.parent();
     if (!parent.length || parent[0].type !== "tag") {
       break;
     }
     const text = cleanText(parent.text()) || "";
-    if (text.length > 500) {
+    if (text.length > 700) {
       break;
     }
-    if (parent.find("h2, h3, h4").length > 0 || parent.find("img").length > 0) {
+    const hasHeading = parent.find("h2, h3, h4").length > 0;
+    const hasImg = parent.find("img").length > 0;
+    if (hasHeading && hasImg) {
       node = parent;
       if (text.length > 20) {
         break;
@@ -84,14 +92,28 @@ function extractYear(text: string): string | null {
 }
 
 function extractDuration(text: string): string | null {
-  const match = text.match(/\b\d+\s*h(?:\s*\d+\s*m)?\b|\b\d+\s*m\b/i);
+  const match = text.match(
+    /\b\d+\s*h(?:\s*\d+\s*(?:min|m))?\b|\b\d+\s*(?:min|m)\b/i
+  );
   return match ? match[0].replace(/\s+/g, " ") : null;
 }
 
 function categoryFromContainer(
   $: cheerio.CheerioAPI,
-  container: cheerio.Cheerio<Element>
+  container: cheerio.Cheerio<AnyNode>,
+  title: string
 ): string | null {
+  const badge = container
+    .find(".movie-genre-badge, a[href*='/genre/'], a[href*='/category/']")
+    .first();
+  if (badge.length > 0) {
+    const badgeText = cleanText(badge.text());
+    if (badgeText && !SKIP_TEXT.has(badgeText.toLowerCase())) {
+      return badgeText;
+    }
+  }
+
+  const titleLower = title.toLowerCase();
   const candidates = container.find("a, span, div").slice(0, 12);
   for (let i = 0; i < candidates.length; i++) {
     const txt = cleanText($(candidates[i]).text());
@@ -99,11 +121,45 @@ function categoryFromContainer(
       txt &&
       txt.length <= 35 &&
       !SKIP_TEXT.has(txt.toLowerCase()) &&
-      !/\b(19\d{2}|20\d{2})\b/.test(txt)
+      txt.toLowerCase() !== titleLower &&
+      !/\b(19\d{2}|20\d{2})\b/.test(txt) &&
+      !/^\d+\s*(?:h|min|m)\b/i.test(txt)
     ) {
       return txt;
     }
   }
+  return null;
+}
+
+function extractThumbnail(
+  container: cheerio.Cheerio<AnyNode>,
+  pageUrl: string
+): string | null {
+  const image = container.find("img").first();
+  if (image.length === 0) return null;
+
+  const candidates = [
+    image.attr("data-src"),
+    image.attr("data-lazy-src"),
+    image.attr("data-original"),
+    image.attr("src"),
+  ];
+
+  for (const raw of candidates) {
+    if (raw && !raw.startsWith("data:image/")) {
+      const resolved = resolveUrl(pageUrl, raw);
+      if (resolved) return resolved;
+    }
+  }
+
+  const srcset = image.attr("srcset") || image.attr("data-srcset");
+  if (srcset) {
+    const firstEntry = srcset.split(",")[0]?.trim().split(/\s+/)[0];
+    if (firstEntry && !firstEntry.startsWith("data:image/")) {
+      return resolveUrl(pageUrl, firstEntry);
+    }
+  }
+
   return null;
 }
 
@@ -112,9 +168,16 @@ export function extractTitles(html: string, pageUrl: string): TitleItem[] {
   const results: TitleItem[] = [];
   const seen = new Set<string>();
 
-  const titleLinks: cheerio.Cheerio<Element>[] = [];
+  const titleLinks: cheerio.Cheerio<AnyNode>[] = [];
   $("h2, h3, h4").each((_, heading) => {
-    const link = $(heading).find("a[href]").first();
+    const headingEl = $(heading);
+    let link: cheerio.Cheerio<AnyNode> = headingEl.find("a[href]").first();
+    if (link.length === 0) {
+      const parentAnchor = headingEl.closest("a[href]");
+      if (parentAnchor.length > 0) {
+        link = parentAnchor;
+      }
+    }
     if (link.length > 0) {
       titleLinks.push(link);
     }
@@ -180,26 +243,18 @@ export function extractTitles(html: string, pageUrl: string): TitleItem[] {
       cardText = title;
     }
 
-    const image = container.find("img").first();
-    let thumbnail: string | null = null;
-    if (image.length > 0) {
-      const rawThumb =
-        image.attr("data-src") ||
-        image.attr("data-lazy-src") ||
-        image.attr("data-original") ||
-        image.attr("src");
-      if (rawThumb) {
-        thumbnail = resolveUrl(pageUrl, rawThumb);
-      }
-    }
+    const thumbnail = extractThumbnail(container, pageUrl);
+    const runtimeEl = cleanText(container.find(".movie-runtime").first().text());
+    const yearEl = cleanText(container.find(".movie-year").first().text());
 
     seen.add(href);
     results.push({
       title,
       url: href,
-      category: categoryFromContainer($, container),
-      year: extractYear(cardText),
-      duration: extractDuration(cardText),
+      category: categoryFromContainer($, container, title),
+      year: (yearEl && extractYear(yearEl)) || extractYear(cardText),
+      duration:
+        (runtimeEl && extractDuration(runtimeEl)) || extractDuration(cardText),
       thumbnail,
       source_page: canonicalUrl(pageUrl),
     });

@@ -20,24 +20,26 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          python-version: "3.12"
-          cache: "pip"
+          node-version: "22"
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+        run: npm install --no-audit --no-fund
 
       - name: Run catalog scan
         env:
-          START_URL: https://vivamaxstream.com/category/vivamax/
+          START_URLS: >-
+            https://vivamaxstream.com/category/vivamax/,
+            https://vivamaxstream.com/category/tbonx/,
+            https://vivamaxstream.com/category/sinemax/,
+            https://vivamaxstream.com/category/cinepop/,
+            https://vivamaxstream.com/category/pinoy-movies/
           REQUEST_TIMEOUT: "25"
           REQUEST_DELAY_SECONDS: "2"
           MAX_PAGES: "100"
-        run: python -m app.main
+        run: npm run scan
 
       - name: Commit updated catalog
         run: |
