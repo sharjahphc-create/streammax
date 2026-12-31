@@ -1,0 +1,5 @@
+{
+  "name": "VivaMax Title Collector",
+  "description": "Catalog metadata collector and viewer for public VivaMax category listings.",
+  "requestFramePermissions": []
+}
